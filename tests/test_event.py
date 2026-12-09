@@ -174,3 +174,102 @@ class TestCrystalSphere:
         if option_index == 1:  # Payment Plan adds a Debt curse
             deck_after = [c["id"] for c in state["player"]["deck"]]
             assert deck_after.count("CARD.DEBT") == deck_before.count("CARD.DEBT") + 1
+
+
+def _deck(state):
+    return [c["id"] for c in state["player"]["deck"]]
+
+
+class TestEventsWithoutScreen:
+    """Event code that shakes the screen, plays a sound or redraws the event's portrait
+    without checking the screen exists: headless, the event must still play through."""
+
+    @pytest.mark.parametrize("option_index, basic, combined", [
+        (0, "CARD.STRIKE_IRONCLAD", "CARD.ULTIMATE_STRIKE"),
+        (1, "CARD.DEFEND_IRONCLAD", "CARD.ULTIMATE_DEFEND"),
+    ])
+    def test_amalgamator_combines_two_basics(self, game, option_index, basic, combined):
+        state = game.start(seed="f3-1")
+        game.skip_neow(state)
+        game.enter_room("event", event="AMALGAMATOR")
+        state = game.act("choose_option", option_index=option_index)
+        assert state["decision"] == "card_select"
+        deck_before = _deck(state)
+
+        state = game.act("select_cards", indices="0,1")
+
+        assert state["decision"] == "map_select"
+        deck_after = _deck(state)
+        assert deck_after.count(basic) == deck_before.count(basic) - 2
+        assert deck_after.count(combined) == deck_before.count(combined) + 1
+        assert len(deck_after) == len(deck_before) - 1
+
+    def test_punch_off_nab_gives_injury_and_relic(self, game):
+        state = game.start(seed="f3-1")
+        game.skip_neow(state)
+        state = game.enter_room("event", event="PUNCH_OFF")
+        deck_before, relics_before = _deck(state), len(state["player"]["relics"])
+
+        state = game.act("choose_option", option_index=0)
+
+        assert state["decision"] == "map_select"
+        assert _deck(state).count("CARD.INJURY") == deck_before.count("CARD.INJURY") + 1
+        assert len(state["player"]["relics"]) == relics_before + 1
+
+    def test_dense_vegetation_rest_leads_to_the_fight(self, game):
+        state = game.start(seed="f3-1")
+        game.skip_neow(state)
+        game.enter_room("event", event="DENSE_VEGETATION")
+
+        state = game.act("choose_option", option_index=1)
+
+        assert state["decision"] == "event_choice"
+        assert [o["text_key"] for o in state["options"]] == ["DENSE_VEGETATION.pages.REST.options.FIGHT"]
+
+    def test_jungle_maze_join_forces_gives_gold(self, game):
+        state = game.start(seed="f3-1")
+        game.skip_neow(state)
+        state = game.enter_room("event", event="JUNGLE_MAZE_ADVENTURE")
+        gold_before = state["player"]["gold"]
+
+        state = game.act("choose_option", option_index=1)
+
+        assert state["decision"] == "map_select"
+        assert state["player"]["gold"] > gold_before
+
+    # Accept picks one of three cases at random; these seeds reach each of them.
+    @pytest.mark.parametrize("seed, case", [
+        ("f3-2", "MERCHANT"), ("f3-1", "NOBLE"), ("f3-3", "NONDESCRIPT"),
+    ])
+    @pytest.mark.parametrize("verdict", [0, 1])
+    def test_trial_verdicts_play_through(self, game, seed, case, verdict):
+        state = game.start(seed=seed)
+        game.skip_neow(state)
+        game.enter_room("event", event="TRIAL")
+
+        state = game.act("choose_option", option_index=0)
+        assert state["decision"] == "event_choice"
+        assert all(o["text_key"].startswith(f"TRIAL.pages.{case}.") for o in state["options"])
+        deck_before = len(_deck(state))
+
+        state = game.act("choose_option", option_index=verdict)
+        for _ in range(3):  # upgrades/transforms pick cards; Nondescript Guilty offers card rewards
+            if state["decision"] == "card_select":
+                state = game.act("select_cards", indices="0,1")
+            elif state["decision"] == "card_reward":
+                state = game.act("skip_card_reward")
+
+        assert state["decision"] == "map_select"
+        guilty_noble = case == "NOBLE" and verdict == 0  # the only verdict without a curse
+        assert len(_deck(state)) == deck_before + (0 if guilty_noble else 1)
+
+    def test_trial_double_down_ends_the_run(self, game):
+        state = game.start(seed="f3-1")
+        game.skip_neow(state)
+        game.enter_room("event", event="TRIAL")
+        state = game.act("choose_option", option_index=1)
+        assert [o["text_key"] for o in state["options"]][1] == "TRIAL.pages.REJECT.options.DOUBLE_DOWN"
+
+        state = game.act("choose_option", option_index=1)
+
+        assert state["decision"] == "game_over"

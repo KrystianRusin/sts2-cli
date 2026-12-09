@@ -3065,6 +3065,14 @@ public class RunSimulator
         // forever for clicks on a UI that doesn't exist headless).
         PatchCrystalSphere();
 
+        // Some events shake the screen or play a sound without checking the screen or
+        // audio exists; headless that call hits null and the event dies halfway through.
+        PatchEventEffects();
+
+        // The Trial redraws its portrait and opens an abandon-run popup, neither of
+        // which exists headless.
+        PatchTrial();
+
         // Initialize localization system (needed for events, cards, etc.)
         InitLocManager();
 
@@ -3245,6 +3253,75 @@ public class RunSimulator
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[WARN] Failed to patch CrystalSphereMinigame.PlayMinigame: {ex.Message}");
+        }
+    }
+
+    private static readonly System.Reflection.BindingFlags AnyInstance =
+        System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.NonPublic;
+
+    /// <summary>
+    /// The method whose IL holds an async method's code: the compiler moves the body
+    /// of an `async` method into a generated state machine's MoveNext.
+    /// </summary>
+    private static System.Reflection.MethodBase CodeOf(System.Reflection.MethodInfo method)
+    {
+        var stateMachine = method.GetCustomAttribute<System.Runtime.CompilerServices.AsyncStateMachineAttribute>();
+        return stateMachine?.StateMachineType.GetMethod("MoveNext", AnyInstance) ?? method;
+    }
+
+    private static void PatchEventEffects()
+    {
+        try
+        {
+            var harmony = new Harmony("sts2headless.eventeffects");
+            var transpiler = new HarmonyMethod(typeof(YieldPatches).GetMethod(nameof(YieldPatches.EffectCallsTranspiler),
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public));
+            // The event options whose code makes such a call outside any null check.
+            var targets = new[]
+            {
+                (typeof(MegaCrit.Sts2.Core.Models.Events.Amalgamator), "CombineStrikes"),
+                (typeof(MegaCrit.Sts2.Core.Models.Events.Amalgamator), "CombineDefends"),
+                (typeof(MegaCrit.Sts2.Core.Models.Events.PunchOff), "Nab"),
+                (typeof(MegaCrit.Sts2.Core.Models.Events.DenseVegetation), "Rest"),
+                (typeof(MegaCrit.Sts2.Core.Models.Events.JungleMazeAdventure), "SafetyInNumbers"),
+            };
+            foreach (var (type, name) in targets)
+            {
+                var method = type.GetMethod(name, AnyInstance);
+                if (method == null)
+                {
+                    Console.Error.WriteLine($"[WARN] Could not find {type.Name}.{name} to patch");
+                    continue;
+                }
+                harmony.Patch(CodeOf(method), transpiler: transpiler);
+            }
+            Console.Error.WriteLine("[INFO] Patched event screen shakes and sounds to skip when there is no screen or audio");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WARN] Failed to patch event effects: {ex.Message}");
+        }
+    }
+
+    private static void PatchTrial()
+    {
+        try
+        {
+            var harmony = new Harmony("sts2headless.trial");
+            var trial = typeof(MegaCrit.Sts2.Core.Models.Events.Trial);
+            var screenGuard = new HarmonyMethod(typeof(YieldPatches).GetMethod(nameof(YieldPatches.EventScreenGuardTranspiler),
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public));
+            foreach (var name in new[] { "Accept", "AddVfxAnchoredToPortrait" })
+                harmony.Patch(CodeOf(trial.GetMethod(name, AnyInstance)!), transpiler: screenGuard);
+
+            var doubleDown = new HarmonyMethod(typeof(YieldPatches).GetMethod(nameof(YieldPatches.TrialDoubleDownPrefix),
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public));
+            harmony.Patch(trial.GetMethod("DoubleDown", AnyInstance)!, prefix: doubleDown);
+            Console.Error.WriteLine("[INFO] Patched The Trial to run without its event screen");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WARN] Failed to patch The Trial: {ex.Message}");
         }
     }
 
@@ -3457,6 +3534,93 @@ public class RunSimulator
             await (Task)complete!.Invoke(game, null)!;
         }
 
+        /// <summary>
+        /// Rewrites each screen-shake or sound call, e.g. `NGame.Instance.ScreenShakeTrauma(s)`,
+        /// into a call to the matching helper below, `ScreenShakeTrauma(NGame.Instance, s)`,
+        /// which skips it when the object is null. The helper takes the same values in the
+        /// same order (the object first), so only the call instruction changes.
+        /// </summary>
+        public static IEnumerable<CodeInstruction> EffectCallsTranspiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var game = typeof(MegaCrit.Sts2.Core.Nodes.NGame);
+            var audio = typeof(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager);
+            var helpers = new Dictionary<System.Reflection.MethodInfo, System.Reflection.MethodInfo>
+            {
+                [AccessTools.Method(game, "ScreenShakeTrauma")] = AccessTools.Method(typeof(YieldPatches), nameof(ScreenShakeTrauma)),
+                [AccessTools.Method(game, "ScreenRumble")] = AccessTools.Method(typeof(YieldPatches), nameof(ScreenRumble)),
+                [AccessTools.Method(audio, "Play")] = AccessTools.Method(typeof(YieldPatches), nameof(PlaySound)),
+                [AccessTools.Method(audio, "Stop")] = AccessTools.Method(typeof(YieldPatches), nameof(StopSound)),
+            };
+            foreach (var instruction in instructions)
+            {
+                if (instruction.operand is System.Reflection.MethodInfo called && helpers.TryGetValue(called, out var helper))
+                {
+                    instruction.opcode = System.Reflection.Emit.OpCodes.Call;
+                    instruction.operand = helper;
+                }
+                yield return instruction;
+            }
+        }
+
+        public static void ScreenShakeTrauma(MegaCrit.Sts2.Core.Nodes.NGame? game,
+            MegaCrit.Sts2.Core.Nodes.Vfx.Utilities.ShakeStrength strength)
+        {
+            game?.ScreenShakeTrauma(strength);
+        }
+
+        public static void ScreenRumble(MegaCrit.Sts2.Core.Nodes.NGame? game,
+            MegaCrit.Sts2.Core.Nodes.Vfx.Utilities.ShakeStrength strength,
+            MegaCrit.Sts2.Core.Nodes.Vfx.Utilities.ShakeDuration duration,
+            MegaCrit.Sts2.Core.Nodes.Vfx.Utilities.RumbleStyle style)
+        {
+            game?.ScreenRumble(strength, duration, style);
+        }
+
+        /// <returns>The sound's handle for Stop; 0 when there is no audio (StopSound then skips too).</returns>
+        public static int PlaySound(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager? audio,
+            string streamName, float volume, MegaCrit.Sts2.Core.Audio.Debug.PitchVariance variance)
+        {
+            return audio?.Play(streamName, volume, variance) ?? 0;
+        }
+
+        public static void StopSound(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager? audio, int id, float fadeTime)
+        {
+            audio?.Stop(id, fadeTime);
+        }
+
+        /// <summary>
+        /// Rewrites `LocalContext.IsMe(player)` into `IsMeOnEventScreen(player)`. Events use
+        /// IsMe to mean "this player is looking at the screen, so update it"; headless,
+        /// nobody is, and the screen (NEventRoom.Instance) is null.
+        /// </summary>
+        public static IEnumerable<CodeInstruction> EventScreenGuardTranspiler(IEnumerable<CodeInstruction> instructions)
+        {
+            var isMe = AccessTools.Method(typeof(LocalContext), nameof(LocalContext.IsMe), new[] { typeof(Player) });
+            var isMeOnScreen = AccessTools.Method(typeof(YieldPatches), nameof(IsMeOnEventScreen));
+            foreach (var instruction in instructions)
+            {
+                if (instruction.Calls(isMe))
+                    instruction.operand = isMeOnScreen;
+                yield return instruction;
+            }
+        }
+
+        public static bool IsMeOnEventScreen(Player? player)
+        {
+            return MegaCrit.Sts2.Core.Nodes.Rooms.NEventRoom.Instance != null && LocalContext.IsMe(player);
+        }
+
+        /// <summary>
+        /// The Trial's "Double Down" opens the abandon-run popup and leaves the choice to it.
+        /// Headless there is no popup: choosing the option is the confirmation, so abandon
+        /// as its Yes button does. The game already marks the option as killing the player.
+        /// </summary>
+        public static bool TrialDoubleDownPrefix(ref Task __result)
+        {
+            RunManager.Instance.Abandon();
+            __result = Task.CompletedTask;
+            return false;
+        }
     }
 
     private static void InitLocManager()
