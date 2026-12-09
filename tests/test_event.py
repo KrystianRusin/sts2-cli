@@ -150,3 +150,27 @@ class TestEventSelectionContinuation:
         ids = [c["id"] for c in state["player"]["deck"]]
         assert ids.count("CARD.PECK") == 1
         assert "CARD.TORIC_TOUGHNESS" not in ids
+
+
+class TestCrystalSphere:
+    """The minigame has no screen headless: the host plays it (random hidden cells,
+    like the game's AutoSlay handler) and grants what was revealed."""
+
+    @pytest.mark.parametrize("option_index", [0, 1])
+    def test_minigame_plays_through_to_the_map(self, game, option_index):
+        state = game.start(seed="crystal-1")
+        game.skip_neow(state)
+        state = game.enter_room("event", event="CRYSTAL_SPHERE")
+        assert state["decision"] == "event_choice"
+        deck_before = [c["id"] for c in state["player"]["deck"]]
+
+        state = game.act("choose_option", option_index=option_index)
+        for _ in range(5):  # revealed card rewards come as card_reward screens
+            if state["decision"] != "card_reward":
+                break
+            state = game.act("skip_card_reward")
+
+        assert state["decision"] == "map_select"
+        if option_index == 1:  # Payment Plan adds a Debt curse
+            deck_after = [c["id"] for c in state["player"]["deck"]]
+            assert deck_after.count("CARD.DEBT") == deck_before.count("CARD.DEBT") + 1

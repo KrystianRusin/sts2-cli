@@ -3,6 +3,7 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Commands;
 using MegaCrit.Sts2.Core.Context;
 using MegaCrit.Sts2.Core.Events;
+using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.Entities.Ascension;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
@@ -3060,6 +3061,10 @@ public class RunSimulator
         // moves (e.g. BygoneEffigy.WakeMove) NRE in headless and break the enemy turn.
         PatchTalkCmd();
 
+        // Play the Crystal Sphere minigame without its screen (it otherwise waits
+        // forever for clicks on a UI that doesn't exist headless).
+        PatchCrystalSphere();
+
         // Initialize localization system (needed for events, cards, etc.)
         InitLocManager();
 
@@ -3218,6 +3223,28 @@ public class RunSimulator
         catch (Exception ex)
         {
             Console.Error.WriteLine($"[WARN] Failed to patch TalkCmd.Play: {ex.Message}");
+        }
+    }
+
+    private static void PatchCrystalSphere()
+    {
+        try
+        {
+            var harmony = new Harmony("sts2headless.crystalsphere");
+            var play = typeof(CrystalSphereMinigame).GetMethod(nameof(CrystalSphereMinigame.PlayMinigame));
+            var prefix = typeof(YieldPatches).GetMethod(nameof(YieldPatches.CrystalSpherePlayPrefix),
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public);
+            if (play == null || prefix == null)
+            {
+                Console.Error.WriteLine("[WARN] Could not find CrystalSphereMinigame.PlayMinigame to patch");
+                return;
+            }
+            harmony.Patch(play, new HarmonyMethod(prefix));
+            Console.Error.WriteLine("[INFO] Patched CrystalSphereMinigame.PlayMinigame() to play headless");
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"[WARN] Failed to patch CrystalSphereMinigame.PlayMinigame: {ex.Message}");
         }
     }
 
@@ -3402,6 +3429,34 @@ public class RunSimulator
             __result = null;
             return false; // Skip original method
         }
+
+        /// <summary>
+        /// Harmony prefix: play the Crystal Sphere minigame without NCrystalSphereScreen.
+        /// The original shows the screen and waits for cell clicks that never come
+        /// headless. Instead, clicks random hidden cells with the default (big) tool
+        /// until the divinations run out, as the game's own AutoSlay
+        /// CrystalSphereScreenHandler does, then grants the revealed items through the
+        /// game's normal reward path. Picks use the event's Rng, so a seed replays.
+        /// </summary>
+        public static bool CrystalSpherePlayPrefix(CrystalSphereMinigame __instance, ref Task __result)
+        {
+            __result = PlayCrystalSphereHeadless(__instance);
+            return false; // Skip original method
+        }
+
+        private static async Task PlayCrystalSphereHeadless(CrystalSphereMinigame game)
+        {
+            while (!game.IsFinished)
+            {
+                var hidden = game.cells.Cast<CrystalSphereCell>().Where(c => c.IsHidden).ToList();
+                if (hidden.Count == 0) break;
+                await game.CellClicked(game.Rng.NextItem(hidden)!);
+            }
+            var complete = typeof(CrystalSphereMinigame).GetMethod("CompleteMinigame",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic);
+            await (Task)complete!.Invoke(game, null)!;
+        }
+
     }
 
     private static void InitLocManager()
