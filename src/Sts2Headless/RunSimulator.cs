@@ -3065,9 +3065,10 @@ public class RunSimulator
         // forever for clicks on a UI that doesn't exist headless).
         PatchCrystalSphere();
 
-        // Some events shake the screen or play a sound without checking the screen or
-        // audio exists; headless that call hits null and the event dies halfway through.
-        PatchEventEffects();
+        // Some events and monster deaths shake the screen, play a sound or animate without
+        // checking the screen or audio exists; headless that call hits null and the event
+        // or the combat's turn loop dies halfway through.
+        PatchScreenEffects();
 
         // The Trial redraws its portrait and opens an abandon-run popup, neither of
         // which exists headless.
@@ -3269,14 +3270,14 @@ public class RunSimulator
         return stateMachine?.StateMachineType.GetMethod("MoveNext", AnyInstance) ?? method;
     }
 
-    private static void PatchEventEffects()
+    private static void PatchScreenEffects()
     {
         try
         {
-            var harmony = new Harmony("sts2headless.eventeffects");
+            var harmony = new Harmony("sts2headless.screeneffects");
             var transpiler = new HarmonyMethod(typeof(YieldPatches).GetMethod(nameof(YieldPatches.EffectCallsTranspiler),
                 System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public));
-            // The event options whose code makes such a call outside any null check.
+            // The event options and death handlers whose code makes such a call outside any null check.
             var targets = new[]
             {
                 (typeof(MegaCrit.Sts2.Core.Models.Events.Amalgamator), "CombineStrikes"),
@@ -3284,10 +3285,13 @@ public class RunSimulator
                 (typeof(MegaCrit.Sts2.Core.Models.Events.PunchOff), "Nab"),
                 (typeof(MegaCrit.Sts2.Core.Models.Events.DenseVegetation), "Rest"),
                 (typeof(MegaCrit.Sts2.Core.Models.Events.JungleMazeAdventure), "SafetyInNumbers"),
+                (typeof(MegaCrit.Sts2.Core.Models.Monsters.Crusher), "BeforeDeath"),
+                (typeof(MegaCrit.Sts2.Core.Models.Monsters.Rocket), "BeforeDeath"),
+                (typeof(MegaCrit.Sts2.Core.Models.Monsters.SoulNexus), "AfterDeath"),
             };
             foreach (var (type, name) in targets)
             {
-                var method = type.GetMethod(name, AnyInstance);
+                var method = type.GetMethod(name, AnyInstance | System.Reflection.BindingFlags.DeclaredOnly);
                 if (method == null)
                 {
                     Console.Error.WriteLine($"[WARN] Could not find {type.Name}.{name} to patch");
@@ -3295,11 +3299,11 @@ public class RunSimulator
                 }
                 harmony.Patch(CodeOf(method), transpiler: transpiler);
             }
-            Console.Error.WriteLine("[INFO] Patched event screen shakes and sounds to skip when there is no screen or audio");
+            Console.Error.WriteLine("[INFO] Patched event and death effects to skip when there is no screen or audio");
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"[WARN] Failed to patch event effects: {ex.Message}");
+            Console.Error.WriteLine($"[WARN] Failed to patch screen effects: {ex.Message}");
         }
     }
 
@@ -3535,7 +3539,7 @@ public class RunSimulator
         }
 
         /// <summary>
-        /// Rewrites each screen-shake or sound call, e.g. `NGame.Instance.ScreenShakeTrauma(s)`,
+        /// Rewrites each screen-shake, sound or creature-node call, e.g. `NGame.Instance.ScreenShakeTrauma(s)`,
         /// into a call to the matching helper below, `ScreenShakeTrauma(NGame.Instance, s)`,
         /// which skips it when the object is null. The helper takes the same values in the
         /// same order (the object first), so only the call instruction changes.
@@ -3544,12 +3548,16 @@ public class RunSimulator
         {
             var game = typeof(MegaCrit.Sts2.Core.Nodes.NGame);
             var audio = typeof(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager);
+            var sfx = typeof(MegaCrit.Sts2.Core.Nodes.Audio.NAudioManager);
+            var combatRoom = typeof(MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom);
             var helpers = new Dictionary<System.Reflection.MethodInfo, System.Reflection.MethodInfo>
             {
                 [AccessTools.Method(game, "ScreenShakeTrauma")] = AccessTools.Method(typeof(YieldPatches), nameof(ScreenShakeTrauma)),
                 [AccessTools.Method(game, "ScreenRumble")] = AccessTools.Method(typeof(YieldPatches), nameof(ScreenRumble)),
                 [AccessTools.Method(audio, "Play")] = AccessTools.Method(typeof(YieldPatches), nameof(PlaySound)),
                 [AccessTools.Method(audio, "Stop")] = AccessTools.Method(typeof(YieldPatches), nameof(StopSound)),
+                [AccessTools.Method(sfx, "PlayOneShot", new[] { typeof(string), typeof(float) })] = AccessTools.Method(typeof(YieldPatches), nameof(PlayOneShot)),
+                [AccessTools.Method(combatRoom, "GetCreatureNode")] = AccessTools.Method(typeof(YieldPatches), nameof(GetCreatureNode)),
             };
             foreach (var instruction in instructions)
             {
@@ -3586,6 +3594,17 @@ public class RunSimulator
         public static void StopSound(MegaCrit.Sts2.Core.Audio.Debug.NDebugAudioManager? audio, int id, float fadeTime)
         {
             audio?.Stop(id, fadeTime);
+        }
+
+        public static void PlayOneShot(MegaCrit.Sts2.Core.Nodes.Audio.NAudioManager? audio, string path, float volume)
+        {
+            audio?.PlayOneShot(path, volume);
+        }
+
+        public static MegaCrit.Sts2.Core.Nodes.Combat.NCreature? GetCreatureNode(
+            MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom? room, MegaCrit.Sts2.Core.Entities.Creatures.Creature? creature)
+        {
+            return room?.GetCreatureNode(creature);
         }
 
         /// <summary>
