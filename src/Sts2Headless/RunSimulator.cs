@@ -1780,7 +1780,7 @@ public class RunSimulator
                 };
             }).ToList();
 
-            return new Dictionary<string, object?>
+            var select = new Dictionary<string, object?>
             {
                 ["type"] = "decision",
                 ["decision"] = "card_select",
@@ -1790,6 +1790,10 @@ public class RunSimulator
                 ["max_select"] = _cardSelector.PendingMaxSelect,
                 ["player"] = PlayerSummary(player),
             };
+            // A selection opened mid-fight: the fight it was opened in, as combat_play shows it.
+            if (_runState?.CurrentRoom is CombatRoom && CombatManager.Instance.IsInProgress)
+                select["fight"] = CombatPlayState(player);
+            return select;
         }
 
         // Check if there's a pending card reward
@@ -1970,11 +1974,37 @@ public class RunSimulator
             ["decision"] = "map_select",
             ["context"] = RunContext(),
             ["choices"] = choices,
+            ["map"] = GetFullMap().GetValueOrDefault("rows"),
             ["player"] = PlayerSummary(_runState!.Players[0]),
             ["act"] = _runState.CurrentActIndex + 1,
             ["act_name"] = _loc.Act(_runState.Act?.Id.Entry ?? "OVERGROWTH"),
             ["floor"] = _runState.ActFloor,
         };
+    }
+
+    /// <summary>A pile's distinct cards with their counts, sorted by id so the draw order isn't given away.</summary>
+    private List<Dictionary<string, object?>> PileContents(IEnumerable<CardModel>? cards)
+    {
+        return (cards ?? Enumerable.Empty<CardModel>())
+            .GroupBy(c => (Id: c.Id.Entry, c.IsUpgraded))
+            .OrderBy(g => g.Key.Id, StringComparer.Ordinal).ThenBy(g => g.Key.IsUpgraded)
+            .Select(g =>
+            {
+                var card = g.OrderBy(c => c.EnergyCost?.GetResolved() ?? 0).First();
+                var stats = new Dictionary<string, object?>();
+                try { foreach (var dv in card.DynamicVars.Values) stats[dv.Name.ToLowerInvariant()] = (int)dv.BaseValue; } catch { }
+                var kws = card.Keywords?.Where(k => k != CardKeyword.None).Select(k => k.ToString()).ToList();
+                return new Dictionary<string, object?>
+                {
+                    ["name"] = _loc.Card(card.Id.Entry),
+                    ["type"] = card.Type.ToString(),
+                    ["cost"] = card.EnergyCost?.GetResolved() ?? 0,
+                    ["upgraded"] = card.IsUpgraded,
+                    ["stats"] = stats.Count > 0 ? stats : null,
+                    ["keywords"] = kws?.Count > 0 ? kws : null,
+                    ["count"] = g.Count(),
+                };
+            }).ToList();
     }
 
     private Dictionary<string, object?> CombatPlayState(Player player)
@@ -2204,6 +2234,8 @@ public class RunSimulator
             ["player_powers"] = playerPowers?.Count > 0 ? playerPowers : null,
             ["draw_pile_count"] = pcs?.DrawPile?.Cards?.Count ?? 0,
             ["discard_pile_count"] = pcs?.DiscardPile?.Cards?.Count ?? 0,
+            ["draw_pile"] = PileContents(pcs?.DrawPile?.Cards),
+            ["discard_pile"] = PileContents(pcs?.DiscardPile?.Cards),
         };
 
         // Character-specific mechanics
