@@ -26,6 +26,7 @@ using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.TestSupport;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Localization;
+using MegaCrit.Sts2.Core.Localization.DynamicVars;
 using MegaCrit.Sts2.Core.Multiplayer.Serialization;
 using MegaCrit.Sts2.Core.Saves;
 using MegaCrit.Sts2.Core.Unlocks;
@@ -224,6 +225,8 @@ public class RunSimulator
     // Pending rewards for card selection (populated after combat, before proceeding)
     private List<Reward>? _pendingRewards;
     private CardReward? _pendingCardReward;
+    private readonly Queue<Reward> _choiceRewards = new();  // the fight's rewards still to offer: cards, card removals
+    private Task? _removalReward;  // the removal being carried out, once its card is picked
     private bool _rewardsProcessed;
     private int _goldBeforeCombat;
     private int _lastKnownHp;
@@ -2271,32 +2274,61 @@ public class RunSimulator
                 var rewards = rewardsSet.Rewards;
                 _syncCtx.Pump();
 
-                // Auto-collect gold and potions, but present card choices to agent
-                var cardRewards = new List<CardReward>();
+                // Auto-collect gold, relics, potions and special cards (the card a Thieving
+                // Hopper stole, the Lantern Key), but present card choices to agent
+                _choiceRewards.Clear();
                 foreach (var reward in rewards)
                 {
                     if (reward is GoldReward || reward is MegaCrit.Sts2.Core.Rewards.RelicReward
-                        || reward is MegaCrit.Sts2.Core.Rewards.PotionReward)
+                        || reward is MegaCrit.Sts2.Core.Rewards.PotionReward
+                        || reward is SpecialCardReward)
                     {
                         try { reward.SelectUnsynchronized().GetAwaiter().GetResult(); _syncCtx.Pump(); }
                         catch (Exception ex) { Log($"Auto-collect reward: {ex.Message}"); }
                     }
-                    else if (reward is CardReward cr)
+                    else if (reward is CardReward || reward is CardRemovalReward)
                     {
-                        cardRewards.Add(cr);
+                        _choiceRewards.Enqueue(reward);
                     }
+                    else Log($"Reward not handled: {reward.GetType().Name}");
                 }
 
-                if (cardRewards.Count > 0)
-                {
-                    _pendingCardReward = cardRewards[0];
-                    _pendingRewards = rewards;
-                    return CardRewardState(player, combatRoom);
-                }
-
-                _pendingRewards = null;
+                _pendingRewards = rewards;
             }
             catch (Exception ex) { Log($"Generate rewards: {ex.Message}"); }
+        }
+
+        // The picked card leaves the deck in the background: let that finish first
+        for (int i = 0; i < 200 && _removalReward is { IsCompleted: false }; i++)
+        {
+            _syncCtx.Pump();
+            Thread.Sleep(10);
+        }
+        if (_removalReward is { IsCompleted: false }) Log("Card removal reward still running after 2 s");
+        _removalReward = null;
+
+        // One choice at a time, in the order of the reward screen
+        while (_choiceRewards.Count > 0)
+        {
+            var reward = _choiceRewards.Dequeue();
+            if (reward is CardReward cardReward)
+            {
+                _pendingCardReward = cardReward;
+                return CardRewardState(player, combatRoom);
+            }
+            // A removal asks for the card: run it in the background until it does (as in DoRemoveCard)
+            var task = Task.Run(() => reward.SelectUnsynchronized());
+            for (int i = 0; i < 100 && !_cardSelector.HasPending && !task.IsCompleted; i++)
+            {
+                _syncCtx.Pump();
+                Thread.Sleep(10);
+            }
+            if (_cardSelector.HasPending)
+            {
+                _removalReward = task;
+                return DetectDecisionPoint();
+            }
+            if (task.IsFaulted) Log($"{reward.GetType().Name}: {task.Exception?.InnerException?.Message}");
         }
 
         // No more pending rewards — proceed
@@ -2478,7 +2510,7 @@ public class RunSimulator
                     {
                         optVars = new Dictionary<string, object?>();
                         foreach (var dv in localEvent.DynamicVars.Values)
-                            optVars[dv.Name] = (int)dv.BaseValue;
+                            optVars[dv.Name] = dv is StringVar text ? _loc.BilingualFromKey(text.StringValue) : (int)dv.BaseValue;
                     }
                 }
                 catch { }
@@ -2515,6 +2547,25 @@ public class RunSimulator
                             optVars["RandomCard"] = _loc.Card(deck[rcIdx].Id.Entry);
                     }
                     catch { }
+                }
+
+                // "Accept the {Relic}": fill in the name, as on the real button. An option's own
+                // variables come first (The Future of Potions has a {Rarity} per option).
+                if (title.Contains('{'))
+                {
+                    var values = new Dictionary<string, object?>();
+                    foreach (var (name, value) in opt.Title?.Variables ?? new Dictionary<string, object>())
+                        values[name] = value switch
+                        {
+                            StringVar text => text.StringValue,
+                            DynamicVar number => (int)number.BaseValue,
+                            LocString text => _loc.Bilingual(text.LocTable, text.LocEntryKey),
+                            _ => value,
+                        };
+                    foreach (var (name, value) in optVars ?? new Dictionary<string, object?>())
+                        values.TryAdd(name, value);
+                    foreach (var (name, value) in values)
+                        title = title.Replace("{" + name + "}", value is string key ? _loc.BilingualFromKey(key) : value?.ToString());
                 }
 
                 return new Dictionary<string, object?>

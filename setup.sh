@@ -216,6 +216,36 @@ foreach (var type in module.Types)
     }
 }
 
+// Patch 3: play by the real rules where TestMode (which we need on, to skip the UI)
+// swaps in fixed values for the game's own tests:
+//   MerchantPotionEntry.CalcCost  no price roll, which also shifts every later shop's stock
+//   CallingBell, Cauldron         always the same relics / potions
+int realRules = 0;
+foreach (var (typeName, methodName) in new[] {
+    ("MerchantPotionEntry", "CalcCost"), ("CallingBell", "GenerateRewards"), ("Cauldron", "GenerateRewards") })
+{
+    foreach (var type in module.Types)
+    {
+        if (type.Name != typeName) continue;
+        foreach (var method in type.Methods)
+        {
+            if (method.Name != methodName || !method.HasBody) continue;
+            foreach (var instruction in method.Body.Instructions)
+            {
+                if (instruction.Operand is not MethodReference called || called.DeclaringType.Name != "TestMode") continue;
+                // Changed in place, so branches to it stay valid.
+                instruction.OpCode = called.Name == "get_IsOn" ? OpCodes.Ldc_I4_0 : OpCodes.Ldc_I4_1;
+                instruction.Operand = null;
+                realRules++;
+                patches++;
+                Console.WriteLine($"  Patched {typeName}.{methodName}: TestMode off");
+            }
+        }
+    }
+}
+if (realRules != 3)
+    throw new Exception($"Expected 3 TestMode checks to patch, found {realRules}: the game changed, review Patch 3");
+
 Console.WriteLine($"Applied {patches} patches");
 var outPath = dllPath + ".patched";
 module.Write(outPath);
